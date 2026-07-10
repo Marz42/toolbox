@@ -1,0 +1,55 @@
+世嘉	SEGA
+世嘉A	SEGA A
+世嘉B	SEGA B
+世嘉C	SEGA C
+世嘉D	SEGA D
+世嘉E	SEGA E
+世嘉F	SEGA F
+世嘉G	SEGA G
+世嘉H	SEGA H
+世嘉I	SEGA I
+世嘉J	SEGA J
+世嘉K	SEGA K
+世嘉L	SEGA L
+世嘉M	SEGA M
+世嘉N	SEGA N
+世嘉O	SEGA O
+世嘉P	SEGA P
+世嘉Q	SEGA Q
+世嘉R	SEGA R
+世嘉S	SEGA S
+世嘉T	SEGA T
+世嘉U	SEGA U
+世嘉V	SEGA V
+世嘉W	SEGA W
+世嘉X	SEGA X
+世嘉Y	SEGA Y
+世嘉Z	SEGA Z
+世界计划	世界計畫
+中二节奏	Chunithm
+人中之龙	人中之龍
+光明力量	光明與黑暗續戰篇
+光明系列	光明與黑暗系列
+刺猬索尼克	音速小子
+噗呦噗呦	魔法氣泡
+梦幻之星在线	夢幻之星網路版
+梦游美国	Daytona USA
+梦精灵	飛天幽夢
+歌姬计划	名伶計畫
+猎天使魔女	魔兵驚天錄
+第七龙神	七龍傳說
+索尼克	音速小子
+索尼克 缤纷色彩	音速小子 繽紛色彩
+索尼克力量	音速小子武力
+索尼克狂欢	音速小子狂熱
+索尼克英雄	音速小子群英會
+索尼克进化	音速小子Advance
+索尼克进化2	音速小子Advance 2
+索尼克进化3	音速小子Advance 3
+索尼克释放	音速小子世界大冒險
+索尼克音爆	音速小子火力全開
+舞萌	Maimai
+舞萌DX	Maimai DX
+贝优妮塔	蓓優妮塔
+铁甲飞龙	飛龍騎士
+龙之力量	聖龍戰記

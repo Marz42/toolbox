@@ -9,7 +9,7 @@ from reportlab.lib.utils import ImageReader
 
 # 1. 元数据配置
 INFO = {
-    "name": "报销单据拼接助手 (V3.1 修复版)",
+    "name": "报销单据拼接助手",
     "icon": "🧾",
     "desc": "支持逐个录入、独立调整每一页的分割比例，并生成多页 PDF。",
     "category": "办公自动化"

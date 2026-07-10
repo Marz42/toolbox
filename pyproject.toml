@@ -17,4 +17,5 @@ dependencies = [
     "reportlab>=4.4.7",
     "streamlit>=1.52.2",
     "yt-dlp>=2025.12.8",
+    "pyotp",
 ]

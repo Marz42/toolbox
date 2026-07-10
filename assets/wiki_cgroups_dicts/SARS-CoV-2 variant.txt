@@ -1,0 +1,15 @@
+伽马	Gamma
+刺突蛋白	棘蛋白
+卡帕	Kappa
+埃塔	Eta
+奥密克戎	Omicron
+德尔塔	Delta
+德尔塔克戎	Deltacron
+拉姆达	Lambda
+泽塔	Zeta
+约塔	Iota
+缪	Mu
+艾普西隆	Epsilon
+西塔	Theta
+贝塔	Beta
+阿尔法	Alpha
