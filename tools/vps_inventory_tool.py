@@ -3,23 +3,33 @@
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from copy import deepcopy
-from datetime import date
-from typing import Any, Dict, List
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import yaml
 except Exception:
     yaml = None
 
+try:
+    import requests
+except Exception:
+    requests = None
+
 
 # 1. 元数据配置
 INFO = {
     "name": "VPS 台账管理器",
     "icon": "🖥️",
-    "desc": "用于填写、查看、导入和导出 VPS 台账；页面为中文，YAML 字段为英文。",
+    "desc": "用于填写、查看、导入和导出 VPS 台账；默认读写本地 data/vps_inventory.yaml。",
     "category": "运维",
 }
+
+DEFAULT_INVENTORY_PATH = Path("data") / "vps_inventory.yaml"
+ACTIVE_COST_STATUSES = {"running", "stopped", "suspended"}
 
 
 # 2. 纯业务逻辑，不含 Streamlit 代码
@@ -500,6 +510,194 @@ def _dump_yaml(data: Dict[str, Any]) -> str:
     )
 
 
+def _load_inventory_file(path: Path) -> Dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    return _parse_yaml(text)
+
+
+def _save_inventory_file(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_dump_yaml(data), encoding="utf-8")
+
+
+def _parse_date(value: Any) -> Optional[date]:
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+        try:
+            return datetime.strptime(text[:10], fmt).date()
+        except ValueError:
+            continue
+
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def _to_float(value: Any) -> Optional[float]:
+    if value is None or value == "":
+        return None
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+
+    text = str(value).strip().replace(",", "")
+    if not text:
+        return None
+
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _item_currency(item: Dict[str, Any], defaults: Dict[str, Any]) -> str:
+    billing = item.get("billing") or {}
+    return str(billing.get("currency") or defaults.get("currency") or "USD").upper()
+
+
+def _monthly_cost(item: Dict[str, Any]) -> Optional[float]:
+    billing = item.get("billing") or {}
+    monthly = _to_float(billing.get("monthly_cost"))
+    if monthly is not None:
+        return monthly
+
+    yearly = _to_float(billing.get("yearly_cost"))
+    if yearly is not None:
+        return yearly / 12.0
+
+    price = _to_float(billing.get("price"))
+    if price is None:
+        return None
+
+    cycle = str(billing.get("billing_cycle") or "").strip().lower()
+    if cycle in {"monthly", "month", "月付", "按月"}:
+        return price
+    if cycle in {"yearly", "year", "annual", "年付", "按年"}:
+        return price / 12.0
+    if cycle in {"quarterly", "quarter", "季付", "按季"}:
+        return price / 3.0
+    if cycle in {"semiannual", "semi-annual", "半年付"}:
+        return price / 6.0
+
+    return None
+
+
+def _reminder_days(item: Dict[str, Any], defaults: Dict[str, Any]) -> int:
+    billing = item.get("billing") or {}
+    value = billing.get("renewal_reminder_days")
+    if value in (None, ""):
+        value = defaults.get("renewal_reminder_days", 15)
+
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 15
+
+
+def _overview_stats(inventory: Dict[str, Any]) -> Dict[str, Any]:
+    items = inventory.get("vps") or []
+    status_counts = Counter(str(item.get("status") or "unknown") for item in items)
+    defaults = inventory.get("defaults") or {}
+    today = date.today()
+
+    overdue = 0
+    upcoming = 0
+    for item in items:
+        if item.get("status") == "decommissioned":
+            continue
+
+        expired_at = _parse_date((item.get("basic") or {}).get("expired_at"))
+        if expired_at is None:
+            continue
+
+        days_left = (expired_at - today).days
+        if days_left < 0:
+            overdue += 1
+        elif days_left <= _reminder_days(item, defaults):
+            upcoming += 1
+
+    return {
+        "total": len(items),
+        "status_counts": dict(status_counts),
+        "running": status_counts.get("running", 0),
+        "stopped": status_counts.get("stopped", 0),
+        "suspended": status_counts.get("suspended", 0),
+        "expired": status_counts.get("expired", 0),
+        "decommissioned": status_counts.get("decommissioned", 0),
+        "overdue": overdue,
+        "upcoming": upcoming,
+    }
+
+
+def _cost_summary(inventory: Dict[str, Any]) -> Dict[str, float]:
+    defaults = inventory.get("defaults") or {}
+    totals: Dict[str, float] = defaultdict(float)
+
+    for item in inventory.get("vps") or []:
+        if item.get("status") not in ACTIVE_COST_STATUSES:
+            continue
+
+        monthly = _monthly_cost(item)
+        if monthly is None:
+            continue
+
+        totals[_item_currency(item, defaults)] += monthly
+
+    return dict(sorted(totals.items()))
+
+
+def _renewal_rows(inventory: Dict[str, Any]) -> List[Dict[str, Any]]:
+    defaults = inventory.get("defaults") or {}
+    today = date.today()
+    rows: List[Dict[str, Any]] = []
+
+    for item in inventory.get("vps") or []:
+        if item.get("status") == "decommissioned":
+            continue
+
+        expired_at = _parse_date((item.get("basic") or {}).get("expired_at"))
+        if expired_at is None:
+            continue
+
+        days_left = (expired_at - today).days
+        reminder = _reminder_days(item, defaults)
+        if days_left > reminder:
+            continue
+
+        if days_left < 0:
+            level = "已过期"
+        elif days_left == 0:
+            level = "今日到期"
+        else:
+            level = "即将到期"
+
+        monthly = _monthly_cost(item)
+        rows.append(
+            {
+                "提醒": level,
+                "编号": item.get("id", ""),
+                "名称": item.get("name", ""),
+                "状态": item.get("status", ""),
+                "服务商": (item.get("basic") or {}).get("provider", ""),
+                "到期日": expired_at.isoformat(),
+                "剩余天数": days_left,
+                "自动续费": "是" if (item.get("basic") or {}).get("auto_renew") else "否",
+                "月成本": f"{monthly:.2f}" if monthly is not None else "",
+                "币种": _item_currency(item, defaults),
+            }
+        )
+
+    rows.sort(key=lambda row: row["剩余天数"])
+    return rows
+
+
 def _label(key: str) -> str:
     return LABELS.get(key, key)
 
@@ -508,19 +706,37 @@ def _help(path: str) -> str:
     return f"YAML 字段：{path}"
 
 
-def _list_to_text(items: List[Any]) -> str:
+def _ip_lookup(ip_address: str) -> dict:
+    """Query ip-api.com for IP geolocation data (free, no API key)."""
+    if requests is None:
+        raise RuntimeError("缺少 requests 库，请安装：pip install requests")
+    url = f"http://ip-api.com/json/{ip_address.strip()}"
+    resp = requests.get(url, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") != "success":
+        raise ValueError(f"IP 查询失败: {data.get('message', '未知错误')}")
+    return data
+
+
+def _list_to_text(items: List[Any], path: str = "") -> str:
     lines = []
+    template = LIST_TEMPLATES.get(path)
 
     for item in items or []:
         if isinstance(item, dict):
-            lines.append(" | ".join(str(value) for value in item.values()))
+            if template:
+                lines.append(" | ".join(str(item.get(key, "")) for key in template))
+            else:
+                lines.append(" | ".join(str(value) for value in item.values()))
         else:
             lines.append(str(item))
 
     return "\n".join(lines)
 
 
-def _parse_list(text: str, path: str) -> Listlines = [line.strip() for line in text.splitlines() if line.strip()]
+def _parse_list(text: str, path: str) -> List:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
     template = LIST_TEMPLATES.get(path)
 
     if not template:
@@ -628,7 +844,7 @@ def _render_value(st, key: str, value: Any, path: str, widget_key: str) -> Any:
 
         text = st.text_area(
             _label(key),
-            value=_list_to_text(value),
+            value=_list_to_text(value, path),
             help=_help(path),
             key=widget_key,
         )
@@ -639,25 +855,97 @@ def _render_value(st, key: str, value: Any, path: str, widget_key: str) -> Any:
 
 
 def _summary_rows(inventory: Dict[str, Any]) -> List[Dict[str, Any]]:
+    defaults = inventory.get("defaults") or {}
+    today = date.today()
     rows = []
 
     for item in inventory.get("vps", []):
+        expired_at = _parse_date((item.get("basic") or {}).get("expired_at"))
+        days_left = (expired_at - today).days if expired_at else None
+        monthly = _monthly_cost(item)
+
         rows.append(
             {
                 "编号": item.get("id", ""),
                 "名称": item.get("name", ""),
                 "状态": item.get("status", ""),
-                "服务商": item.get("basic", {}).get("provider", ""),
-                "主 IPv4": item.get("network", {}).get("ipv4", {}).get("primary", ""),
-                "用途": item.get("usage", {}).get("purpose", ""),
-                "环境": item.get("usage", {}).get("environment", ""),
-                "到期日": item.get("basic", {}).get("expired_at", ""),
-                "安全状态": item.get("security", {}).get("security_status", ""),
-                "监控状态": item.get("monitoring", {}).get("check_status", ""),
+                "服务商": (item.get("basic") or {}).get("provider", ""),
+                "主 IPv4": (item.get("network") or {}).get("ipv4", {}).get("primary", ""),
+                "用途": (item.get("usage") or {}).get("purpose", ""),
+                "环境": (item.get("usage") or {}).get("environment", ""),
+                "到期日": expired_at.isoformat() if expired_at else (item.get("basic") or {}).get("expired_at", ""),
+                "剩余天数": days_left if days_left is not None else "",
+                "月成本": f"{monthly:.2f}" if monthly is not None else "",
+                "币种": _item_currency(item, defaults),
+                "安全状态": (item.get("security") or {}).get("security_status", ""),
+                "监控状态": (item.get("monitoring") or {}).get("check_status", ""),
             }
         )
 
     return rows
+
+
+def _persist_inventory(inventory: Dict[str, Any], path: Path) -> Tuple[bool, str]:
+    inventory.setdefault("metadata", {})["last_updated"] = _today()
+    try:
+        _save_inventory_file(path, inventory)
+        return True, f"已保存到 `{path}`"
+    except Exception as exc:
+        return False, f"写入本地文件失败：{exc}"
+
+
+def _render_overview(st, inventory: Dict[str, Any]) -> None:
+    stats = _overview_stats(inventory)
+    costs = _cost_summary(inventory)
+    renewals = _renewal_rows(inventory)
+    defaults = inventory.get("defaults") or {}
+    reminder_default = defaults.get("renewal_reminder_days", 15)
+
+    st.markdown("### 概览")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("总数", stats["total"])
+    m2.metric("运行中", stats["running"])
+    m3.metric("已停止", stats["stopped"])
+    m4.metric("即将到期", stats["upcoming"])
+    m5.metric("已过期", stats["overdue"])
+
+    if stats["total"]:
+        status_bits = [
+            f"`{name}` {count}"
+            for name, count in sorted(stats["status_counts"].items())
+        ]
+        st.caption("状态分布：" + " · ".join(status_bits))
+
+    st.markdown("### 成本汇总")
+    st.caption("仅统计状态为 running / stopped / suspended 的机器；优先用月成本，否则按年成本或计费周期折算。")
+    if costs:
+        cost_cols = st.columns(min(len(costs), 4))
+        for index, (currency, amount) in enumerate(costs.items()):
+            with cost_cols[index % len(cost_cols)]:
+                st.metric(f"月成本 ({currency})", f"{amount:,.2f}")
+                st.caption(f"年化约 {amount * 12:,.2f} {currency}")
+    else:
+        st.info("暂无可用费用数据。请在各 VPS 的「费用」里填写 monthly_cost / yearly_cost / price。")
+
+    st.markdown("### 到期提醒")
+    st.caption(f"默认提醒窗口：到期前 {reminder_default} 天（可在项目设置或单机费用里调整）。")
+    if renewals:
+        overdue = [row for row in renewals if row["提醒"] == "已过期"]
+        soon = [row for row in renewals if row["提醒"] != "已过期"]
+        if overdue:
+            st.error(f"有 {len(overdue)} 台已过期，请尽快处理续费或更新状态。")
+        if soon:
+            st.warning(f"有 {len(soon)} 台在提醒窗口内即将到期。")
+        st.dataframe(renewals, use_container_width=True)
+    else:
+        st.success("当前没有需要提醒的到期项。")
+
+    st.markdown("### 全部记录")
+    rows = _summary_rows(inventory)
+    if rows:
+        st.dataframe(rows, use_container_width=True)
+    else:
+        st.info("当前还没有 VPS 记录，请到“填写 / 编辑 VPS”里添加。")
 
 
 # 3. 界面渲染入口
@@ -669,16 +957,60 @@ def main(st):
         st.error("当前环境缺少 PyYAML，请先安装：pip install pyyaml")
         return
 
+    inventory_path = DEFAULT_INVENTORY_PATH
+
     if "vps_inventory" not in st.session_state:
-        st.session_state.vps_inventory = _empty_inventory()
+        if inventory_path.exists():
+            try:
+                st.session_state.vps_inventory = _load_inventory_file(inventory_path)
+                st.session_state.vps_inventory_source = str(inventory_path)
+            except Exception as exc:
+                st.session_state.vps_inventory = _empty_inventory()
+                st.session_state.vps_inventory_source = "empty"
+                st.session_state.vps_load_error = str(exc)
+        else:
+            st.session_state.vps_inventory = _empty_inventory()
+            st.session_state.vps_inventory_source = "empty"
 
     inventory = st.session_state.vps_inventory
 
     with st.sidebar:
         st.header("📁 文件")
+        st.caption(f"默认路径：`{inventory_path}`")
+
+        if st.session_state.get("vps_load_error"):
+            st.error(f"启动时读取本地文件失败：{st.session_state.vps_load_error}")
+            del st.session_state.vps_load_error
+        elif st.session_state.get("vps_inventory_source") == str(inventory_path):
+            st.success("已从本地默认文件加载")
+        elif not inventory_path.exists():
+            st.info("本地默认文件尚不存在，保存后会自动创建。")
+
+        if st.button("从本地重新加载", use_container_width=True):
+            if inventory_path.exists():
+                try:
+                    st.session_state.vps_inventory = _load_inventory_file(inventory_path)
+                    st.session_state.vps_inventory_source = str(inventory_path)
+                    st.success("已重新加载")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"重新加载失败：{exc}")
+            else:
+                st.warning("本地文件不存在，无法加载。")
+
+        if st.button("保存到本地", type="primary", use_container_width=True):
+            ok, message = _persist_inventory(inventory, inventory_path)
+            st.session_state.vps_inventory = inventory
+            if ok:
+                st.session_state.vps_inventory_source = str(inventory_path)
+                st.success(message)
+            else:
+                st.error(message)
+
+        st.divider()
 
         uploaded = st.file_uploader(
-            "导入已有 inventory.yaml",
+            "导入 YAML（覆盖当前内存数据）",
             type=["yaml", "yml"],
         )
 
@@ -686,7 +1018,8 @@ def main(st):
             try:
                 text = uploaded.read().decode("utf-8")
                 st.session_state.vps_inventory = _parse_yaml(text)
-                st.success("导入成功")
+                st.session_state.vps_inventory_source = f"upload:{uploaded.name}"
+                st.success("导入成功（尚未写入本地，请点「保存到本地」）")
                 st.rerun()
             except Exception as exc:
                 st.error(f"导入失败：{exc}")
@@ -696,6 +1029,7 @@ def main(st):
             data=_dump_yaml(inventory).encode("utf-8"),
             file_name="inventory.yaml",
             mime="text/yaml",
+            use_container_width=True,
         )
 
         st.warning("不要在 YAML 中保存明文密码、私钥、Token 或恢复码。")
@@ -710,15 +1044,11 @@ def main(st):
         ]
     )
 
-    with tabsst.markdown("### VPS 总览")
+    with tabs[0]:
+        _render_overview(st, inventory)
 
-        rows = _summary_rows(inventory)
-        if rows:
-            st.dataframe(rows, use_container_width=True)
-        else:
-            st.info("当前还没有 VPS 记录，请到“填写 / 编辑 VPS”里添加。")
-
-    with tabsst.markdown("### 项目元数据和默认设置")
+    with tabs[1]:
+        st.markdown("### 项目元数据和默认设置")
 
         with st.form("project_settings_form"):
             st.markdown("#### 元数据")
@@ -740,12 +1070,17 @@ def main(st):
             )
 
             if st.form_submit_button("保存项目设置"):
-                inventory["metadata"]["last_updated"] = _today()
                 st.session_state.vps_inventory = inventory
-                st.success("项目设置已保存")
+                ok, message = _persist_inventory(inventory, inventory_path)
+                if ok:
+                    st.session_state.vps_inventory_source = str(inventory_path)
+                    st.success(f"项目设置已保存。{message}")
+                else:
+                    st.warning(f"项目设置已更新到内存，但{message}")
                 st.rerun()
 
-    with tabslabels = [
+    with tabs[2]:
+        labels = [
             f"{index + 1}. {item.get('id') or '未编号'} - {item.get('name') or '未命名'}"
             for index, item in enumerate(inventory.get("vps", []))
         ]
@@ -758,6 +1093,51 @@ def main(st):
         else:
             edit_index = labels.index(choice)
             record = deepcopy(inventory["vps"][edit_index])
+
+        # --- IP 自动查询 ---
+        st.divider()
+        st.caption("🌐 输入 IP 地址一键填充位置、网络、IP 信誉字段（数据来源：ip-api.com）")
+        ip_col1, ip_col2 = st.columns([3, 1])
+        with ip_col1:
+            lookup_ip = st.text_input(
+                "IP 地址",
+                placeholder="例如: 1.2.3.4",
+                key="ip_lookup_input",
+                label_visibility="collapsed",
+            )
+        with ip_col2:
+            do_lookup = st.button("🔍 自动填充", key="ip_lookup_btn", use_container_width=True)
+
+        if do_lookup and lookup_ip.strip():
+            try:
+                ip_data = _ip_lookup(lookup_ip.strip())
+                updates = {
+                    "vps_location_country": ip_data.get("country"),
+                    "vps_location_city": ip_data.get("city"),
+                    "vps_location_region": ip_data.get("regionName"),
+                    "vps_location_timezone": ip_data.get("timezone"),
+                    "vps_ip_reputation_isp": ip_data.get("isp"),
+                    "vps_ip_reputation_asn": ip_data.get("as"),
+                    "vps_ip_reputation_country": ip_data.get("countryCode"),
+                    "vps_ip_reputation_region": ip_data.get("regionName"),
+                    "vps_network_ipv4_primary": ip_data.get("query"),
+                }
+                reverse = ip_data.get("reverse")
+                if reverse:
+                    updates["vps_network_reverse_dns"] = reverse
+
+                filled_count = 0
+                for skey, svalue in updates.items():
+                    if svalue and not st.session_state.get(skey):
+                        st.session_state[skey] = str(svalue)
+                        filled_count += 1
+
+                if filled_count:
+                    st.success(f"✅ 已自动填充 {filled_count} 个字段")
+                else:
+                    st.info("所有字段已有值，未覆盖")
+            except Exception as exc:
+                st.error(f"查询失败：{exc}")
 
         with st.form("vps_form"):
             st.markdown("### 基础标识")
@@ -849,29 +1229,42 @@ def main(st):
             else:
                 inventory["vps"][edit_index] = record
 
-            inventory.setdefault("metadata", {})["last_updated"] = _today()
             st.session_state.vps_inventory = inventory
-            st.success("已保存")
+            ok, message = _persist_inventory(inventory, inventory_path)
+            if ok:
+                st.session_state.vps_inventory_source = str(inventory_path)
+                st.success(f"已保存。{message}")
+            else:
+                st.warning(f"已更新到内存，但{message}")
             st.rerun()
 
         if delete_clicked and edit_index is not None:
             inventory["vps"].pop(edit_index)
-            inventory.setdefault("metadata", {})["last_updated"] = _today()
             st.session_state.vps_inventory = inventory
-            st.success("已删除")
+            ok, message = _persist_inventory(inventory, inventory_path)
+            if ok:
+                st.session_state.vps_inventory_source = str(inventory_path)
+                st.success(f"已删除。{message}")
+            else:
+                st.warning(f"已从内存删除，但{message}")
             st.rerun()
 
-    with tabsst.markdown("### YAML 预览")
+    with tabs[3]:
+        st.markdown("### YAML 预览")
         st.code(_dump_yaml(inventory), language="yaml")
 
-    with tabsst.markdown(
-            """
+    with tabs[4]:
+        st.markdown(
+            f"""
 ### 使用说明
 
+- 默认本地文件：`{inventory_path}`。启动时自动加载；保存 VPS / 项目设置时会自动写回。
+- 侧边栏可手动「保存到本地」「从本地重新加载」，也可导入/导出 YAML。
 - 页面字段名和说明为中文，方便手工填写。
 - 导入和导出的 YAML 字段名保持英文，方便脚本读取。
 - 普通列表字段：每行一个。
 - 复杂列表字段：使用 `|` 分隔，页面会提示字段顺序。
+- 总览会按 `renewal_reminder_days` 提示即将到期/已过期机器，并汇总月成本。
 - 不建议保存明文密码、私钥、API Token、恢复码等敏感信息。
 
 ### 推荐状态值

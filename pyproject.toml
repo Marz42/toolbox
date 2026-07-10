@@ -18,4 +18,5 @@ dependencies = [
     "streamlit>=1.52.2",
     "yt-dlp>=2025.12.8",
     "pyotp",
+    "requests>=2.32.0",
 ]
